@@ -680,90 +680,10 @@ static void openai_choice(cJSON *chat)
 	}
 	cJSON_DeleteItemFromObject(chat, "tool_choice");
 }
-/*
- * Chat keeps tool calls on assistant messages and tool answers in
- * role "tool"; Messages wants tool_use blocks and tool_result blocks.
- */
-static void openai_message(cJSON *message)
-{
-	cJSON *calls = cJSON_DetachItemFromObject(message, "tool_calls");
-	cJSON *call, *content, *blocks, *block, *fn, *item, *parsed;
-
-	if (!cJSON_IsArray(calls)) {
-		cJSON_Delete(calls);
-		return;
-	}
-	content = get(message, "content");
-	blocks = cJSON_IsArray(content) ? content : NULL;
-	if (!blocks) {
-		blocks = cJSON_CreateArray();
-		if (!blocks) {
-			cJSON_Delete(calls);
-			return;
-		}
-		if (cJSON_IsString(content)) {
-			item = cJSON_CreateObject();
-			if (item) {
-				cJSON_AddStringToObject(item, "type", "text");
-				cJSON_AddStringToObject(item, "text",
-				    content->valuestring);
-				cJSON_AddItemToArray(blocks, item);
-			}
-}
-		cJSON_ReplaceItemInObject(message, "content", blocks);
-	}
-	cJSON_ArrayForEach(call, calls) {
-		fn = get(call, "function");
-		if (!cJSON_IsObject(fn))
-			continue;
-		block = cJSON_CreateObject();
-		if (!block)
-			break;
-		cJSON_AddStringToObject(block, "type", "tool_use");
-		item = get(call, "id");
-		if (cJSON_IsString(item))
-			cJSON_AddStringToObject(block, "id", item->valuestring);
-		item = get(fn, "name");
-		cJSON_AddStringToObject(block, "name",
-		    cJSON_IsString(item) ? item->valuestring : "");
-		item = get(fn, "arguments");
-		parsed = cJSON_IsString(item) ? cJSON_Parse(item->valuestring)
-		    : cJSON_IsObject(item) ? cJSON_Duplicate(item, 1) : NULL;
-		cJSON_AddItemToObject(block, "input",
-		    parsed ? parsed : cJSON_CreateObject());
-		cJSON_AddItemToArray(blocks, block);
-	}
-	cJSON_Delete(calls);
-}
-
-
-static void openai_stop(cJSON *chat)
-{
-	cJSON *item = get(chat, "stop"), *list;
-
-	if (!item)
-		return;
-	list = cJSON_IsArray(item) ? cJSON_DetachItemFromObject(chat, "stop") : NULL;
-	if (!list && cJSON_IsString(item)) {
-		list = cJSON_CreateArray();
-		if (list)
-			cJSON_AddItemToArray(list,
-			    cJSON_CreateString(item->valuestring));
-	}
-	cJSON_DeleteItemFromObject(chat, "stop");
-	if (!list || !list->child) {
-		cJSON_Delete(list);
-		return;
-	}
-	cJSON_DeleteItemFromObject(chat, "stop_sequences");
-	cJSON_AddItemToObject(chat, "stop_sequences", list);
-}
-
 /* Messages API has no system role; hoist system text to top level. */
 static void openai_system(cJSON *chat)
 {
 	struct buf sys = {0};
-
 	size_t i = 0;
 	cJSON *messages = get(chat, "messages"), *item, *part;
 
@@ -790,7 +710,6 @@ static void openai_system(cJSON *chat)
 	free(sys.s);
 }
 
-
 /* Absent keys must be added; ReplaceItem would drop the value. */
 static void set_item(cJSON *object, const char *key, cJSON *item)
 {
@@ -813,36 +732,164 @@ static int cache_on(void)
 	return !off || strcmp(off, "0");
 }
 
-/* The billing line sits inside the cached prefix, so keep cch fixed. */
+/* CODEX_PROXY_DEBUG_USAGE=1 turns the usage and cache-churn logging on. */
+static int usage_debug(void)
+{
+	const char *debug = getenv("CODEX_PROXY_DEBUG_USAGE");
+
+	return debug && !strcmp(debug, "1");
+}
+
+/* The gateway takes at most four breakpoints, and it only looks some twenty
+ * blocks back for the entry a breakpoint reads, so the rolling message marks
+ * stay inside both limits.
+ */
+#define CACHE_MARK_MAX 4
+#define CACHE_LOOKBACK 16
+
+/* CODEX_PROXY_CACHE_TTL=1h writes the stable tools and system prefix with a
+ * one hour lifetime, so a loop that waits on a human does not pay for a full
+ * rewrite.  The longer TTL has to come first in the prompt, so only the tool
+ * and system marks ask for it; the rolling message mark stays at 5m.  The
+ * gateway needs the extended-cache-ttl beta for this.
+ */
+static const char *cache_ttl(int head)
+{
+	static int one_hour = -1;
+	const char *env;
+
+	if (one_hour < 0) {
+		env = getenv("CODEX_PROXY_CACHE_TTL");
+		one_hour = env && !strcasecmp(env, "1h");
+		/* cache_ttl() runs after the arguments are parsed, so this sees
+		 * the --beta override; the gateway answers 400 for a ttl that
+		 * no beta covers. */
+		if (one_hour && !strstr(anthropic_beta,
+			"extended-cache-ttl")) {
+			fputs("CODEX_PROXY_CACHE_TTL=1h needs "
+			    "extended-cache-ttl-2025-04-11 in --beta; using 5m\n",
+			    stderr);
+			one_hour = 0;
+		}
+	}
+	return head && one_hour ? "1h" : NULL;
+}
+
+/*
+ * The billing line sits inside the cached prefix, so cch must not move
+ * between requests or across restarts: one changed byte at the front of
+ * system clears the system and message cache of every open session.  Hash
+ * the version string instead of the clock, and let CODEX_PROXY_CCH pin it.
+ */
+static unsigned long long fnv1a(const char *s)
+{
+	unsigned long long h = 14695981039346656037ULL;
+
+	while (s && *s)
+		h = (h ^ (unsigned char)*s++) * 1099511628211ULL;
+	return h;
+}
+
 static unsigned long cache_nonce(void)
 {
 	static unsigned long nonce;
+	const char *pin = getenv("CODEX_PROXY_CCH"), *env;
+	char *end;
 
-	if (!nonce) {
-		nonce = (unsigned long)time(NULL)
-		    ^ (unsigned long)(size_t)&nonce;
+	if (nonce)
+		return nonce;
+	if (pin && *pin) {
+		nonce = strtoul(pin, &end, 16) & 0xffffffffUL;
+		if (end == pin)
+			nonce = fnv1a(pin) & 0xffffffffUL;
 		if (!nonce)
 			nonce = 1;
+		return nonce;
 	}
+	env = getenv("CODEX_PROXY_CLAUDE_VERSION");
+	nonce = (fnv1a(env && *env ? env : "2.1.280") & 0xfffffff0UL) | 4;
 	return nonce;
 }
 
-static void cache_mark(cJSON *item)
+/* Whether a block carries anything; an empty block is not a breakpoint. */
+static int cache_block(cJSON *block)
 {
+	cJSON *item = get(block, "text");
+
+	if (!item)
+		item = get(block, "content");
+	if (cJSON_IsString(item))
+		return item->valuestring[0] != 0;
+	return (cJSON_IsArray(item) || cJSON_IsObject(item)) && item->child;
+}
+
+/* The API rejects a breakpoint on a thinking block or on an empty one. */
+static int cache_markable(cJSON *block)
+{
+	const char *type;
+
+	if (!cJSON_IsObject(block))
+		return 0;
+	type = field(block, "type");
+	if (!strcmp(type, "thinking") || !strcmp(type, "redacted_thinking"))
+		return 0;
+	if (!strcmp(type, "text") || !strcmp(type, "tool_result"))
+		return cache_block(block);
+	return 1;
+}
+
+/* Breakpoints already in the request, in one array of marked objects. */
+static int cache_marked(cJSON *array)
+{
+	cJSON *item;
+	int n = 0;
+
+	if (!cJSON_IsArray(array))
+		return 0;
+	for (item = array->child; item; item = item->next)
+		n += cJSON_IsObject(item) && get(item, "cache_control") != NULL;
+	return n;
+}
+
+/* Breakpoints already in the request: tools, system and message blocks. */
+static int cache_marks(cJSON *chat)
+{
+	cJSON *messages = get(chat, "messages"), *item, *content;
+	int n;
+
+	n = cache_marked(get(chat, "system")) + cache_marked(get(chat, "tools"));
+	if (!cJSON_IsArray(messages))
+		return n;
+	for (item = messages->child; item; item = item->next) {
+		content = get(item, "content");
+		n += cache_marked(content);
+	}
+	return n;
+}
+
+/* Mark one block unless all four breakpoints are taken; head asks for the TTL. */
+static void cache_mark(cJSON *chat, cJSON *item, int head)
+{
+	const char *ttl;
 	cJSON *mark;
 
 	if (!cJSON_IsObject(item) || get(item, "cache_control"))
+		return;
+	if (chat && cache_marks(chat) >= CACHE_MARK_MAX)
 		return;
 	mark = cJSON_CreateObject();
 	if (!mark)
 		return;
 	cJSON_AddStringToObject(mark, "type", "ephemeral");
+	ttl = cache_ttl(head);
+	if (ttl)
+		cJSON_AddStringToObject(mark, "ttl", ttl);
 	cJSON_AddItemToObject(item, "cache_control", mark);
 }
 
-
 /* One Messages text block; only the marked one joins the cached prefix. */
-static void openai_block(cJSON *blocks, const char *text, size_t n, int mark)
+static void openai_block(cJSON *chat, cJSON *blocks, const char *text,
+    size_t n, int mark)
 {
 	cJSON *block = cJSON_CreateObject();
 	char *tmp;
@@ -856,13 +903,13 @@ static void openai_block(cJSON *blocks, const char *text, size_t n, int mark)
 	cJSON_AddStringToObject(block, "text", tmp);
 	free(tmp);
 	if (mark)
-		cache_mark(block);
+		cache_mark(chat, block, 1);
 	cJSON_AddItemToArray(blocks, block);
 }
+
 /* Mark the stable prefix: the system prompt, then the last tool. */
 static void openai_cache(cJSON *chat)
 {
-
 	cJSON *system = get(chat, "system"), *blocks, *tools, *last;
 	const char *text;
 	char *nl;
@@ -870,64 +917,83 @@ static void openai_cache(cJSON *chat)
 
 	if (!cache_on())
 		return;
-	text = str(system);
-	if (cJSON_IsString(system) && text[0]) {
-		blocks = cJSON_CreateArray();
-		if (!blocks)
-			return;
-		/* Claude Code sends its billing line as a block of its own, and the
-		 * gateway only reads system text that follows that block. */
-		if (!strncmp(text, "x-anthropic-billing-header:", 27)
-		    && (nl = strstr(text, "\n\n")) != NULL)
-			cut = (size_t)(nl - text) + 2;
-		if (cut)
-			openai_block(blocks, text, cut, 0);
-		openai_block(blocks, text + cut, strlen(text + cut), 1);
-		set_item(chat, "system", blocks);
+	if (cJSON_IsArray(system)) {
+		/* A native client sent its own system blocks and the billing line
+		 * went in front of them; mark the last one it left unmarked. */
+		for (last = system->child; last && last->next; last = last->next)
+			;
+		if (cache_markable(last))
+			cache_mark(chat, last, 1);
+	} else {
+		text = str(system);
+		if (cJSON_IsString(system) && text[0]) {
+			blocks = cJSON_CreateArray();
+			if (!blocks)
+				return;
+			/* Claude Code sends its billing line as a block of its own, and the
+			 * gateway only reads system text that follows that block. */
+			if (!strncmp(text, "x-anthropic-billing-header:", 27)
+			    && (nl = strstr(text, "\n\n")) != NULL)
+				cut = (size_t)(nl - text) + 2;
+			if (cut)
+				openai_block(chat, blocks, text, cut, 0);
+			openai_block(chat, blocks, text + cut, strlen(text + cut), 1);
+			set_item(chat, "system", blocks);
+		}
 	}
 	tools = get(chat, "tools");
 	if (!cJSON_IsArray(tools))
 		return;
 	for (last = tools->child; last && last->next; last = last->next)
 		;
-	cache_mark(last);
+	if (cache_markable(last))
+		cache_mark(chat, last, 1);
+}
+
+/* Chat sends stop as a string or a list; Messages wants stop_sequences. */
+static void openai_stop(cJSON *chat)
+{
+	cJSON *item = get(chat, "stop"), *list = NULL;
+	int i;
+
+	if (!item)
+		return;
+	if (cJSON_IsArray(item)) {
+		list = cJSON_DetachItemFromObject(chat, "stop");
+		for (i = cJSON_GetArraySize(list) - 1; i >= 0; i--)
+			if (!cJSON_IsString(cJSON_GetArrayItem(list, i)))
+				cJSON_DeleteItemFromArray(list, i);
+	} else if (cJSON_IsString(item)) {
+		list = cJSON_CreateArray();
+		if (list)
+			cJSON_AddItemToArray(list,
+			    cJSON_CreateString(item->valuestring));
+	}
+	cJSON_DeleteItemFromObject(chat, "stop");
+	if (!list || !list->child) {
+		cJSON_Delete(list);
+		return;
+	}
+	cJSON_DeleteItemFromObject(chat, "stop_sequences");
+	cJSON_AddItemToObject(chat, "stop_sequences", list);
 }
 
 /*
- * The gateway meters cache_control on message blocks only: marks on the
- * system and tool blocks are schema-checked but never billed.  A mark also
- * counts only once the block behind it reaches the model minimum, measured
- * at 1024 tokens on Sonnet and 4096 on Opus and Haiku, so mark the newest
- * block past the smallest floor and fall back to the newest block: a floor
- * the model does not accept costs nothing extra.  The cached prefix runs
- * tools, system prompt and transcript, which is what the next round reads
- * back as cache_read_input_tokens.  Four breakpoints at most, one of which
- * the gateway assigns to tools on its own.
+ * Rolling message breakpoints.  A hit needs a byte-identical prefix up to a
+ * mark, and the gateway only looks some twenty blocks back for the entry a
+ * mark reads, so two marks ride along with the transcript: the last block of
+ * the last message, which is the point the next round reads back, and one
+ * about CACHE_LOOKBACK blocks earlier, which is the entry this round reads.
+ * Marking only the newest big block instead left every block written after it
+ * unbilled, and a mark that drifted further back than the lookback rewrote
+ * the whole conversation at 1.25x.  Four breakpoints at most, the tool and
+ * system marks included; the client's own marks count too.
  */
-static size_t cache_block(cJSON *block)
-{
-	cJSON *item = get(block, "text");
-	char *printed;
-	size_t n = 0;
-
-	if (!item)
-		item = get(block, "content");
-	if (cJSON_IsString(item))
-		return strlen(item->valuestring);
-	if (!item)
-		return 0;
-	printed = cJSON_PrintUnformatted(item);
-	if (printed) {
-		n = strlen(printed);
-		free(printed);
-	}
-	return n;
-}
-
-static void openai_cache_tail(cJSON *chat)
+static void openai_cache_messages(cJSON *chat)
 {
 	cJSON *messages = get(chat, "messages"), *message, *content, *block;
-	cJSON *large = NULL, *last = NULL;
+	cJSON **blocks = NULL, *marked = NULL;
+	size_t n = 0, cap = 0, at = 0, second;
 
 	if (!cache_on() || !cJSON_IsArray(messages))
 		return;
@@ -936,12 +1002,45 @@ static void openai_cache_tail(cJSON *chat)
 		if (!cJSON_IsArray(content))
 			continue;
 		for (block = content->child; block; block = block->next) {
-			last = block;
-			if (cache_block(block) >= 4096)	/* ~1024 tokens */
-				large = block;
+			if (!cache_markable(block))
+				continue;
+			if (n == cap) {
+				cJSON **grown;
+
+				cap = cap ? cap * 2 : 64;
+				grown = realloc(blocks, cap * sizeof *blocks);
+				if (!grown) {
+					free(blocks);
+					return;
+				}
+				blocks = grown;
+			}
+			blocks[n++] = block;
+			/* The client marked this block itself, so this round has a
+			 * read point already and the transcript below it is short
+			 * enough to rewrite. */
+			if (get(block, "cache_control")) {
+				marked = block;
+				at = n - 1;
+			}
 		}
 	}
-	cache_mark(large ? large : last);
+	if (!n) {
+		free(blocks);
+		return;
+	}
+	if (marked && usage_debug() && n - at > CACHE_LOOKBACK)
+		fprintf(stderr, "cache: newest mark sits %zu blocks behind the "
+		    "tail, expect a full rewrite\n", n - at);
+	/* A second breakpoint is worth a slot only when this round still reads a
+	 * prefix back and no mark inside the lookback covers it, and it has to
+	 * leave the last slot to the tail mark. */
+	second = n > CACHE_LOOKBACK ? n - 1 - CACHE_LOOKBACK : 0;
+	if (second && n - at > CACHE_LOOKBACK
+	    && cache_marks(chat) < CACHE_MARK_MAX - 1)
+		cache_mark(chat, blocks[second], 0);
+	cache_mark(chat, blocks[n - 1], 0);
+	free(blocks);
 }
 
 /*
@@ -958,7 +1057,7 @@ static void openai_billing(cJSON *chat)
 	struct buf sys = {
 		0
 	};
-	cJSON *old = get(chat, "system");
+	cJSON *old = get(chat, "system"), *block;
 	const char *env = getenv("CODEX_PROXY_CLAUDE_VERSION");
 	const char *off = getenv("CODEX_PROXY_CC_BILLING");
 	char *tag;
@@ -976,6 +1075,25 @@ static void openai_billing(cJSON *chat)
 	    "x-anthropic-billing-header: cc_version=%s; cc_entrypoint=cli; "
 	    "cch=%08lx;", env,
 	    (unsigned long)cache_nonce());
+	if (cJSON_IsArray(old)) {
+		/* Claude Code and the SDKs send system as a block list; replacing it
+		 * with the billing line alone drops the client prompt and its own
+		 * cache_control marks.  Insert the billing block in front instead,
+		 * unless the client (Claude Code itself) already sent one. */
+		if (!strncmp(field(old->child, "text"),
+		    "x-anthropic-billing-header:", 27)) {
+			free(tag);
+			return;
+		}
+		block = cJSON_CreateObject();
+		if (block) {
+			cJSON_AddStringToObject(block, "type", "text");
+			cJSON_AddStringToObject(block, "text", tag);
+			cJSON_InsertItemInArray(old, 0, block);
+		}
+		free(tag);
+		return;
+	}
 	if (cJSON_IsString(old) && old->valuestring[0]) {
 		append(&sys, tag, strlen(tag));
 		append(&sys, "\n\n", 2);
@@ -988,8 +1106,7 @@ static void openai_billing(cJSON *chat)
 	free(sys.s);
 }
 
-	/* Chat roles and tool traffic become Messages API blocks. */
-
+/* Chat roles and tool traffic become Messages API blocks. */
 static void openai_messages(cJSON *chat)
 {
 	static const char *const junk[] = {"audio", "function_call", "name",
@@ -1004,6 +1121,12 @@ static void openai_messages(cJSON *chat)
 		part = get(item, "content");
 		for (i = 0; i < sizeof(junk) / sizeof(*junk); i++)
 			cJSON_DeleteItemFromObject(item, junk[i]);
+		/* A native Messages request already carries content as blocks.
+		 * Rebuilding it here finds no text and no tool_calls, so it would
+		 * replace every message with "" and drop the client's marks. */
+		if (cJSON_IsArray(part) && !get(item, "tool_calls")
+		    && strcmp(field(item, "role"), "tool"))
+			continue;
 		if (!strcmp(field(item, "role"), "tool")) {
 			block = cJSON_CreateObject();
 			if (!block) {
@@ -1083,14 +1206,17 @@ static void openai_request(cJSON *chat)
 
 	openai_tools(chat);
 	openai_choice(chat);
+	openai_stop(chat);
 
 	openai_system(chat);
 	openai_billing(chat);
-	openai_cache(chat);
 
 	openai_messages(chat);
 
-	openai_cache_tail(chat);
+	/* Tools, system and transcript marks are all counted against the four
+	 * breakpoints, so they go on once the blocks are in their final shape. */
+	openai_cache(chat);
+	openai_cache_messages(chat);
 	item = get(chat, "service_tier");
 	if (item && (!cJSON_IsString(item)
 	    || (strcmp(item->valuestring, "auto")
@@ -1098,6 +1224,25 @@ static void openai_request(cJSON *chat)
 		cJSON_DeleteItemFromObject(chat, "service_tier");
 	for (i = 0; i < sizeof(junk) / sizeof(*junk); i++)
 		cJSON_DeleteItemFromObject(chat, junk[i]);
+
+	if (usage_debug()) {
+		/* Prefix churn from the client (tools reordered, a timestamp in the
+		 * system prompt) shows up here as a changing hash. */
+		cJSON *stable[2];
+		char *printed[2];
+		size_t k;
+
+		stable[0] = get(chat, "tools");
+		stable[1] = get(chat, "system");
+		for (k = 0; k < 2; k++)
+			printed[k] = stable[k]
+			    ? cJSON_PrintUnformatted(stable[k]) : NULL;
+		fprintf(stderr, "upstream prefix: tools %08lx system %08lx\n",
+		    (unsigned long)(printed[0] ? fnv1a(printed[0]) : 0),
+		    (unsigned long)(printed[1] ? fnv1a(printed[1]) : 0));
+		for (k = 0; k < 2; k++)
+			free(printed[k]);
+	}
 
 	if (getenv("CODEX_PROXY_DEBUG_REQ")) {
 		char *dump = cJSON_PrintUnformatted(chat);
@@ -1214,65 +1359,82 @@ static cJSON *anthropic_chat(cJSON *msg)
 	return chat;
 }
 
-/* Confirm caching from stderr: CODEX_PROXY_DEBUG_USAGE=1 logs the upstream
- * usage object, including the cache counters, for every request.  Streams
- * carry the same object inside the SSE body, so look there too.
+/*
+ * Confirm caching from stderr: CODEX_PROXY_DEBUG_USAGE=1 logs the cache
+ * counters of every request.  A stream carries them twice: message_start has
+ * the input and cache counts, and only the last message_delta has a correct
+ * output count, so scan the SSE body for every "usage" object and keep the
+ * last non-zero value of each counter.
  */
+static void usage_take(cJSON *usage, double *counters)
+{
+	static const char *const keys[] = {"input_tokens",
+	    "cache_read_input_tokens", "cache_creation_input_tokens",
+	    "output_tokens"};
+	cJSON *item;
+	size_t i;
+
+	for (i = 0; i < sizeof(keys) / sizeof(*keys); i++) {
+		item = get(usage, keys[i]);
+		if (cJSON_IsNumber(item) && cJSON_GetNumberValue(item) > 0)
+			counters[i] = cJSON_GetNumberValue(item);
+	}
+}
+
 static void log_usage(struct buf *body, long status)
 {
-	const char *debug = getenv("CODEX_PROXY_DEBUG_USAGE");
-	cJSON *reply, *usage, *solo = NULL, *item;
-	double in = 0, read = 0, write = 0, out = 0;
+	static unsigned long request;
+	double c[4] = {0, 0, 0, 0}, total;
+	cJSON *reply, *usage, *solo = NULL;
+	const char *mark;
 
-	if (!debug || strcmp(debug, "1") || !body->s)
+	if (!usage_debug() || !body->s)
 		return;
+	request++;
 	reply = cJSON_ParseWithOpts(body->s, NULL, 1);
 	usage = get(reply, "usage");
-	if (!usage) {
-		const char *mark = strstr(body->s, "\"usage\":");
-		if (mark)
-			usage = solo = cJSON_ParseWithOpts(mark + 8, NULL, 1);
-	}
-	if (!cJSON_IsObject(usage)) {
-		cJSON_Delete(solo);
+	if (cJSON_IsObject(usage))
+		usage_take(usage, c);
+	else
+		for (mark = body->s; (mark = strstr(mark, "\"usage\":")) != NULL; ) {
+			solo = cJSON_ParseWithOpts(mark + 8, NULL, 0);
+			mark += 8;
+			if (cJSON_IsObject(solo))
+				usage_take(solo, c);
+			cJSON_Delete(solo);
+			solo = NULL;
+		}
+	if (!c[0] && !c[1] && !c[2] && !c[3]) {
 		cJSON_Delete(reply);
 		return;
 	}
-	item = get(usage, "input_tokens");
-	if (item)
-		in = cJSON_GetNumberValue(item);
-	item = get(usage, "cache_read_input_tokens");
-	if (item)
-		read = cJSON_GetNumberValue(item);
-	item = get(usage, "cache_creation_input_tokens");
-	if (item)
-		write = cJSON_GetNumberValue(item);
-	item = get(usage, "output_tokens");
-	if (item)
-		out = cJSON_GetNumberValue(item);
+	total = c[0] + c[1] + c[2];
 	fprintf(stderr, "upstream usage http %ld: input %.0f cache_read %.0f"
-	    " cache_write %.0f output %.0f\n", status, in, read, write, out);
-	cJSON_Delete(solo);
+	    " cache_write %.0f output %.0f uncached %.0f%%\n", status, c[0], c[1],
+	    c[2], c[3], total > 0 ? (c[0] + c[2]) * 100 / total : 0.0);
+	/* A round that still writes more than half of its prompt to cache never
+	 * read anything back: the mark drifted past the lookback, or the thinking
+	 * and tool_choice settings moved the prefix. */
+	if (request > 1 && c[2] > 0.5 * total)
+		fprintf(stderr, "cache miss http %ld: %.0f of %.0f input tokens"
+		    " rewritten at 1.25x\n", status, c[2], total);
 	cJSON_Delete(reply);
 }
 
-static void complete_anthropic(int fd, const char *path, cJSON *chat, cJSON **auth)
+/*
+ * Thinking has to stay put.  Any change to the thinking settings clears the
+ * message cache, so the first request of the process pins the budget and the
+ * later ones follow it even when the client switches reasoning_effort or the
+ * effort implied by max_tokens.
+ */
+static long request_budget(cJSON *chat)
 {
-	struct buf body = {0};
-	char url[512], *encoded;
+	cJSON *item = get(chat, "reasoning_effort");
 	double number;
-	long budget = thinking_budget, status = 0;
-	int rc, attempt, stream, chat_api = !strcmp(path, "/v1/chat/completions");
-	cJSON *item;
+	long budget = 0;
 
-	if (!cJSON_IsObject(chat)) {
-		reply_invalid(fd, "request body must be a JSON object");
-		return;
-	}
-	item = get(chat, "reasoning_effort");
-	if (!budget && cJSON_IsString(item))
+	if (cJSON_IsString(item))
 		budget = effort_budget(item->valuestring);
-
 	if (!budget) {
 		item = get(chat, "reasoning_budget_tokens");
 		if (cJSON_IsNumber(item)) {
@@ -1282,6 +1444,56 @@ static void complete_anthropic(int fd, const char *path, cJSON *chat, cJSON **au
 				budget = 512000;
 		}
 	}
+	return budget;
+}
+
+/*
+ * A Chat Completions tool loop cannot replay thinking: anthropic_chat() folds
+ * a thinking block into reasoning_content and openai_messages() drops that as
+ * junk, so the assistant turns would not be byte stable with thinking on.
+ */
+static int chat_tool_history(cJSON *chat)
+{
+	cJSON *messages = get(chat, "messages"), *item;
+
+	if (!cJSON_IsArray(messages))
+		return 0;
+	for (item = messages->child; item; item = item->next)
+		if (cJSON_IsArray(get(item, "tool_calls"))
+		    || !strcmp(field(item, "role"), "tool"))
+			return 1;
+	return 0;
+}
+
+static void complete_anthropic(int fd, const char *path, cJSON *chat, cJSON **auth)
+{
+	struct buf body = {0};
+	char url[512], *encoded;
+	double number;
+	static long pinned;
+	long budget, status = 0;
+	int rc, attempt, stream, thinking_off;
+	int chat_api = !strcmp(path, "/v1/chat/completions");
+	cJSON *item;
+
+	if (!cJSON_IsObject(chat)) {
+		reply_invalid(fd, "request body must be a JSON object");
+		return;
+	}
+	/* openai_request() drops the reasoning fields, so settle the budget
+	 * while they are still there.  A request that asks for no thinking does
+	 * not pin 0: that would turn thinking off for every later client. */
+	if (pinned <= 0) {
+		pinned = thinking_budget ? thinking_budget
+		    : effort_budget(reasoning_effort);
+		if (!pinned)
+			pinned = request_budget(chat);
+		if (usage_debug() && pinned)
+			fprintf(stderr, "cache: thinking budget pinned to %ld\n",
+			    pinned);
+	}
+	budget = pinned;
+	thinking_off = chat_api && chat_tool_history(chat);
 	openai_request(chat);
 
 	if (chat_api) {
@@ -1304,23 +1516,45 @@ static void complete_anthropic(int fd, const char *path, cJSON *chat, cJSON **au
 		reply_invalid(fd, "max_tokens must be a number");
 		return;
 	}
-	if (item && !strcmp(path, "/v1/messages/count_tokens"))
-		cJSON_DeleteItemFromObject(chat, "max_tokens");
 	number = item ? cJSON_GetNumberValue(item) : 0;
+	/* count_tokens takes no max_tokens; drop it and forget the freed item. */
+	if (item && !strcmp(path, "/v1/messages/count_tokens")) {
+		cJSON_DeleteItemFromObject(chat, "max_tokens");
+		item = NULL;
+		number = 0;
+	}
 	stream = cJSON_IsTrue(get(chat, "stream"));
-	if (!budget)
-		budget = effort_budget(reasoning_effort);
 	/* One ceiling covers thinking and the answer; keep the answer room. */
 	if (!item && chat_api) {
 		number = budget + 2048 < 32000 ? 32000.0 : (double)budget + 2048;
 		cJSON_AddNumberToObject(chat, "max_tokens", number);
 	}
-	if (budget && number && number <= (double)budget + 1024)
-		budget = number > 2048 ? (long)(number - 1024) : 0;
+	if (budget && number && number <= (double)budget + 1024) {
+		/* Lowering the budget here would move budget_tokens and clear the
+		 * message cache, so raise the ceiling and keep the budget.  A
+		 * thinking object of the client's own is left exactly as it is. */
+		if (get(chat, "thinking"))
+			budget = 0;
+		else {
+			number = (double)budget + 1024;
+			set_item(chat, "max_tokens", cJSON_CreateNumber(number));
+		}
+	}
 	/* Forcing tool use conflicts with extended thinking. */
 	item = get(chat, "tool_choice");
-	if (cJSON_IsObject(item) && strcmp(field(item, "type"), "none"))
+	if (cJSON_IsObject(item) && strcmp(field(item, "type"), "none")) {
+		if (budget && usage_debug())
+			fprintf(stderr, "cache: thinking off for tool_choice %s; "
+			    "the message cache clears this round\n",
+			    field(item, "type"));
 		budget = 0;
+	}
+	if (budget && thinking_off) {
+		if (usage_debug())
+			fprintf(stderr, "cache: thinking off on a chat tool loop; "
+			    "thinking blocks are not replayed\n");
+		budget = 0;
+	}
 	if (budget >= 1024 && (!strcmp(path, "/v1/messages") || chat_api)
 	    && !get(chat, "thinking")) {
 		item = cJSON_AddObjectToObject(chat, "thinking");

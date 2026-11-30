@@ -218,33 +218,66 @@ authenticates and is then metered.
 
 An agent loop resends the same system prompt and tool list on every tool
 round.  The Messages API bills a cached prefix that ends at a
-`"cache_control": {"type": "ephemeral"}` breakpoint, and this gateway meters
-that mark on a **message block only**: marks on the `system` blocks and on
-`tools` are schema-checked (answering a wrong field there with HTTP 400
-`system.1.cache_control.ephemeral.scope: Extra inputs are not permitted`)
-but never billed, so `openai_cache_tail()` marks the newest message block
-past 4096 characters and falls back to the newest block when none is.  The
-breakpoint must also sit behind the model minimum, measured here at about
-1024 tokens on Sonnet and about 4096 on Opus and Haiku; a mark under the
-floor is accepted and costs nothing.  The mark is placed after the tool
-traffic is converted to blocks, so it never lands on a `tool_result` that
-`tools` already covers, and four breakpoints in a request is the most the
-gateway allows.
+`"cache_control": {"type": "ephemeral"}` breakpoint, so the gateway keeps the
+breakpoint at the end of the transcript: `openai_cache()` marks the last
+`tools` entry and the last `system` block, and `openai_cache_messages()`
+marks the newest block of the newest message, which is where a tool round
+adds its text.  Marks sit on blocks, never on a whole message, and blocks
+that hold `thinking`, `redacted_thinking` or empty text are left alone.
 
-The `cch` field of the Claude Code billing line is fixed for the life of the
-process (`cache_nonce()`); it used to carry `time(NULL) ^ request pointer`,
-which changed the first cached system line on every request.
-`CODEX_PROXY_CACHE=0` drops every mark, and `CODEX_PROXY_CC_BILLING=0` drops
-the billing line itself.
+Four breakpoints is the most a request may carry, counting the marks the
+client sent itself: the marks are added tools, system, second to last
+position, newest block, and the process stops when the budget is used, so a
+client that already set four marks gets no extra mark from us.  Marks on
+`tools` and on `system` blocks answer a wrong field there with HTTP 400
+(`system.1.cache_control.ephemeral.scope: Extra inputs are not permitted`)
+and measured here they never billed on their own; they stay because a prefix
+that runs through them cannot be confirmed unbilled on every model, and a
+breakpoint that is not billed costs nothing.  The breakpoint must also sit
+behind the model minimum, measured at about 1024 tokens on Sonnet and about
+4096 on Opus and Haiku; a mark under the floor is accepted and bills nothing.
+
+A mark only on the newest block throws the cache away in the shape nextvi
+actually sends, where a large tool result is followed by rounds of small
+blocks: the new newest block no longer contains the prefix the old newest
+block pinned, so every round rewrites the whole conversation at 1.25x.  So
+when the newest block sits more than `CACHE_LOOKBACK` (16) blocks behind the
+mark closest to it, a second mark is dropped 16 blocks back.  The old prefix
+then stays pinned while the round appends its few blocks in front of it, and
+the newest mark still bills the tail.
+
+Two knobs.  `CODEX_PROXY_CACHE_TTL=1h` asks for the one hour TTL on the tools
+and system marks; that needs `--beta extended-cache-ttl-2025-04-11` on the
+request, and without the beta the proxy says so on stderr and stays at 5m.
+The rolling mark on the transcript is always 5m, since it moves every round.
+`CODEX_PROXY_CCH=hex` overrides the `cch` field of the Claude Code billing
+line, which is otherwise derived from the Claude Code version and fixed for
+the life of the process (`cache_nonce()`); it used to carry
+`time(NULL) ^ request pointer`, which rewrote the first cached system line on
+every request.  `CODEX_PROXY_CACHE=0` drops every mark, and
+`CODEX_PROXY_CC_BILLING=0` drops the billing line itself.
 
 To watch the counters, start the proxy with `CODEX_PROXY_DEBUG_USAGE=1`: each
 request logs `upstream usage http 200: input N cache_read N cache_write N
-output N` to stderr, reading the counters from the SSE body when the request
-streams.  `CODEX_PROXY_DEBUG_REQ=/tmp/req.json` also writes the exact outbound
-body and its headers to `/tmp/req.json[.hdrs]`, which is how the placements
-above were measured.  Chat Completions clients get the same numbers back:
-cached tokens are added to `prompt_tokens` and reported as
-`usage.prompt_tokens_details.cached_tokens`.
+output N uncached NN%` to stderr, reading the counters from the SSE body when
+the request streams, and a request that rewrote more than half of its input
+at 1.25x gets a `cache miss` line saying how many tokens went unread.  The
+same flag logs `upstream prefix: tools HASH system HASH`, the hash of the
+tools and system blocks as they left the gateway: two rounds that should hit
+the cache must show the same pair.  Chat Completions clients get the same
+numbers back: cached tokens are added to `prompt_tokens` and reported as
+`usage.prompt_tokens_details.cached_tokens`.  `CODEX_PROXY_DEBUG_REQ=/tmp/req.json`
+also writes the exact outbound body and its headers to `/tmp/req.json[.hdrs]`,
+which is how the placements above were measured.
 
 `./test.sh` proves the loop end to end: one long marked prompt billed
 `cache_write 5378` on its first round and `cache_read 5378` on its second.
+It then runs an offline suite against a mock Messages endpoint - a second
+proxy started with `--upstream-anthropic` pointing at it - that replays usage
+the way a cache does, and checks that a native body with array `system` and
+array message `content` is passed through with only its own breakpoints, that
+a second round reads back what the first one wrote, that the blocks after a
+large tool result enter the cache, that four client breakpoints leave no room
+for another mark, and that `cch` survives a restart.  Those need no
+credentials, so the request shape stays covered when the subscription is
+rate limited.
