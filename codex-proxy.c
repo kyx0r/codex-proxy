@@ -1864,7 +1864,6 @@ static int refresh(cJSON **auth)
 		cJSON_AddStringToObject(req, "client_id", anthropic_client_id);
 		cJSON_AddStringToObject(req, "grant_type", "refresh_token");
 		cJSON_AddStringToObject(req, "refresh_token", field(*auth, "refresh_token"));
-		cJSON_AddStringToObject(req, "scope", anthropic_scopes);
 		copy(req, "code_verifier", get(*auth, "code_verifier"));
 		tokens = token_request(anthropic_token_url, req, &status);
 		fresh = status == 200 ? anthropic_token_auth(tokens, *auth, NULL) : NULL;
@@ -2173,8 +2172,8 @@ static int anthropic_login(void)
 		goto done;
 	}
 	if (status < 200 || status > 299) {
-		fprintf(stderr, "token exchange failed (HTTP %ld): %s\n", status,
-			field(tokens, "error"));
+		fprintf(stderr, "token exchange failed (HTTP %ld): %s %s\n", status,
+			field(tokens, "error"), field(tokens, "error_description"));
 		cJSON_Delete(tokens);
 		goto done;
 	}
